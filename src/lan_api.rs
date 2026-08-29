@@ -217,9 +217,15 @@ pub struct LanDevice {
 impl LanDevice {
     pub async fn send_request(&self, msg: Request) -> anyhow::Result<()> {
         log::trace!("LanDevice::send_request to {:?} {msg:?}", self.ip);
-        let client = udp_socket_for_target(self.ip).await?;
-        let data = serde_json::to_string(&RequestMessage { msg })?;
-        client.send_to(data.as_bytes(), (self.ip, CMD_PORT)).await?;
+        let ip = self.ip;
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            let client = udp_socket_for_target(ip).await?;
+            let data = serde_json::to_string(&RequestMessage { msg })?;
+            client.send_to(data.as_bytes(), (ip, CMD_PORT)).await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .with_context(|| format!("timed out sending LAN request to {ip:?}"))??;
 
         Ok(())
     }
@@ -450,6 +456,71 @@ async fn send_scan(options: &DiscoOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Route a received LAN packet to any interested per-request listeners and, for
+/// scan responses, to the discovery channel.
+///
+/// The `inner.mux` lock is released before any channel send: holding it across a
+/// bounded-channel `.await` can wedge every LAN API call (all of which take
+/// `mux`) if a single receiver stalls. See CLAUDE.md / issue #227.
+async fn process_packet(
+    addr: SocketAddr,
+    data: &[u8],
+    inner: &Arc<ClientInner>,
+    tx: &Sender<LanDevice>,
+) -> anyhow::Result<()> {
+    log::trace!(
+        "process_packet: addr={addr:?} data={}",
+        String::from_utf8_lossy(data)
+    );
+
+    let mut response: ResponseWrapper =
+        from_json(data).with_context(|| format!("Parsing: {}", String::from_utf8_lossy(data)))?;
+
+    // This is frustrating; some newer devices don't emit the ip field
+    // as defined in the spec.  What we do to deal with this is default
+    // the ip to the v4 unspecified address during deserialization and
+    // check for it here. We'll assume that the ip to use is the ip
+    // from which we got the scan response.
+    // <https://github.com/wez/govee2mqtt/issues/437>
+    if let Response::Scan(dev) = &mut response.msg {
+        if dev.ip.is_unspecified() {
+            dev.ip = addr.ip();
+        } else if dev.ip != addr.ip() {
+            log::warn!(
+                "Got scan packet from {addr:?} which has ip set to a different device {dev:?}"
+            );
+        }
+    }
+
+    let listeners: Vec<Sender<Response>> = {
+        let mut mux = inner.mux.lock().await;
+        mux.retain(|l| !l.tx.is_closed());
+        mux.iter()
+            .filter(|l| l.addr == addr.ip())
+            .map(|l| l.tx.clone())
+            .collect()
+    };
+
+    for listener in listeners {
+        // Best-effort: an active `query_status`/`scan_ip` drains its
+        // capacity-1 channel promptly; never block on a stalled one.
+        if let Err(err) = listener.try_send(response.msg.clone()) {
+            log::trace!("lan listener delivery skipped: {err:#}");
+        }
+    }
+
+    if let Response::Scan(info) = response.msg {
+        if tokio::time::timeout(Duration::from_secs(2), tx.send(info))
+            .await
+            .is_err()
+        {
+            log::warn!("timed out delivering scan result from {addr:?} to disco consumer");
+        }
+    }
+
+    Ok(())
+}
+
 async fn lan_disco(
     options: DiscoOptions,
     inner: Arc<ClientInner>,
@@ -464,51 +535,6 @@ async fn lan_disco(
         `homebridge-govee`.",
     )?;
     let (tx, rx) = channel(8);
-
-    async fn process_packet(
-        addr: SocketAddr,
-        data: &[u8],
-        inner: &Arc<ClientInner>,
-        tx: &Sender<LanDevice>,
-    ) -> anyhow::Result<()> {
-        log::trace!(
-            "process_packet: addr={addr:?} data={}",
-            String::from_utf8_lossy(data)
-        );
-
-        let mut response: ResponseWrapper = from_json(data)
-            .with_context(|| format!("Parsing: {}", String::from_utf8_lossy(data)))?;
-
-        // This is frustrating; some newer devices don't emit the ip field
-        // as defined in the spec.  What we do to deal with this is default
-        // the ip to the v4 unspecified address during deserialization and
-        // check for it here. We'll assume that the ip to use is the ip
-        // from which we got the scan response.
-        // <https://github.com/wez/govee2mqtt/issues/437>
-        if let Response::Scan(dev) = &mut response.msg {
-            if dev.ip.is_unspecified() {
-                dev.ip = addr.ip();
-            } else if dev.ip != addr.ip() {
-                log::warn!(
-                    "Got scan packet from {addr:?} which has ip set to a different device {dev:?}"
-                );
-            }
-        }
-
-        let mut mux = inner.mux.lock().await;
-        mux.retain(|l| !l.tx.is_closed());
-        for l in mux.iter() {
-            if l.addr == addr.ip() {
-                l.tx.send(response.msg.clone()).await.ok();
-            }
-        }
-
-        if let Response::Scan(info) = response.msg {
-            tx.send(info).await?;
-        }
-
-        Ok(())
-    }
 
     async fn run_disco(
         options: &DiscoOptions,
@@ -613,5 +639,51 @@ impl Client {
         }
 
         anyhow::bail!("timed out waiting for status");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    /// Regression test for the issue #227 deadlock: `process_packet` must not
+    /// hold `inner.mux` (nor block) when a per-request listener's channel is
+    /// full and nobody is draining it.
+    #[tokio::test]
+    async fn process_packet_does_not_wedge_on_a_full_listener() {
+        let inner = Arc::new(ClientInner::default());
+        let ip: IpAddr = Ipv4Addr::new(10, 0, 0, 5).into();
+
+        // A listener whose capacity-1 channel is already full and never read.
+        let (listener_tx, _listener_rx) = channel::<Response>(1);
+        listener_tx
+            .try_send(Response::DevStatus(DeviceStatus::default()))
+            .unwrap();
+        inner.mux.lock().await.push(ClientListener {
+            addr: ip,
+            tx: listener_tx,
+        });
+
+        let (disco_tx, _disco_rx) = channel::<LanDevice>(8);
+        let data = serde_json::to_vec(&ResponseWrapper {
+            msg: Response::DevStatus(DeviceStatus {
+                on: true,
+                brightness: 42,
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            process_packet(SocketAddr::new(ip, LISTEN_PORT), &data, &inner, &disco_tx),
+        )
+        .await
+        .expect("process_packet must not block on a full listener")
+        .expect("process_packet should succeed");
+
+        // The lock is immediately available -> it was released before the send.
+        assert!(inner.mux.try_lock().is_ok());
     }
 }

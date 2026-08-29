@@ -8,13 +8,17 @@ use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
 use crate::platform_api::{from_json, DeviceType};
 use crate::service::device::Device as ServiceDevice;
+use crate::service::mqtt::publish_with_timeout;
 use crate::service::state::StateHandle;
+use crate::service::watchdog::{Signal, Watchdog};
 use crate::temperature::TemperatureScale;
 use anyhow::Context;
+use arc_swap::ArcSwap;
 use async_channel::Receiver;
 use mosquitto_rs::router::{MqttRouter, Params, Payload, State};
 use mosquitto_rs::{Client, Event, QoS};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -109,6 +113,7 @@ impl HassArguments {
 #[derive(Clone)]
 pub struct HassClient {
     client: Client,
+    watchdog: Arc<Watchdog>,
 }
 
 impl HassClient {
@@ -149,9 +154,8 @@ impl HassClient {
         payload: P,
     ) -> anyhow::Result<()> {
         log::trace!("{topic} -> {payload}");
-        self.client
-            .publish(topic, payload, QoS::AtMostOnce, false)
-            .await?;
+        publish_with_timeout(&self.client, topic, payload, QoS::AtMostOnce, false).await?;
+        self.watchdog.note(Signal::MqttPublish);
         Ok(())
     }
 
@@ -162,9 +166,8 @@ impl HassClient {
     ) -> anyhow::Result<()> {
         let payload = serde_json::to_string(&payload)?;
         log::trace!("{topic} -> {payload}");
-        self.client
-            .publish(topic, payload, QoS::AtMostOnce, false)
-            .await?;
+        publish_with_timeout(&self.client, topic, payload, QoS::AtMostOnce, false).await?;
+        self.watchdog.note(Signal::MqttPublish);
         Ok(())
     }
 
@@ -487,10 +490,12 @@ async fn mqtt_homeassitant_status(
     Payload(status): Payload<String>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let client = state
-        .get_hass_client()
-        .await
-        .expect("hass client to be present");
+    let Some(client) = state.get_hass_client().await else {
+        log::warn!(
+            "Home Assistant status changed to {status}, but the hass client is not ready yet"
+        );
+        return Ok(());
+    };
 
     log::info!("Home Assistant status changed: {status}, waiting {HASS_REGISTER_DELAY:?} before re-registering entities");
     tokio::time::sleep(HASS_REGISTER_DELAY).await;
@@ -509,7 +514,11 @@ async fn run_mqtt_loop(
     // we register with hass
     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
-    async fn rebuild_router(
+    /// (Re)subscribe to every topic we handle. Run on first connect and again
+    /// after each reconnect (the broker session is fresh). Deliberately does
+    /// *not* sleep or publish — that work is done separately so it can't block
+    /// the MQTT event loop.
+    async fn build_router(
         client: &Client,
         state: &StateHandle,
     ) -> anyhow::Result<Arc<MqttRouter<StateHandle>>> {
@@ -569,25 +578,54 @@ async fn run_mqtt_loop(
             .route("gv2mqtt/:id/set-mode-scene", mqtt_set_mode_scene)
             .await?;
 
-        tokio::time::sleep(HASS_REGISTER_DELAY).await;
-        state
-            .get_hass_client()
-            .await
-            .expect("have hass client")
-            .register_with_hass(state)
-            .await
-            .context("register_with_hass")?;
-
         Ok(Arc::new(router))
     }
 
-    let mut router = rebuild_router(&client, &state).await?;
+    /// After a (re)connect, wait for hass to be ready then re-announce discovery
+    /// and current state. Errors are logged, not propagated: a transient failure
+    /// here must not tear down the MQTT event loop (dropping the subscriber
+    /// would make mosquitto-rs disconnect permanently). The watchdog covers a
+    /// genuinely wedged publish path.
+    async fn register_after_connect(state: &StateHandle) {
+        tokio::time::sleep(HASS_REGISTER_DELAY).await;
+        let Some(hass) = state.get_hass_client().await else {
+            log::warn!("register_after_connect: hass client not ready");
+            return;
+        };
+        for attempt in 1..=5 {
+            match hass.register_with_hass(state).await {
+                Ok(()) => return,
+                Err(err) => {
+                    log::error!(
+                        "register_with_hass after (re)connect (attempt {attempt}/5): {err:#}"
+                    );
+                    tokio::time::sleep(tokio::time::Duration::from_secs(10 * attempt)).await;
+                }
+            }
+        }
+        log::error!(
+            "register_with_hass did not succeed after several attempts; \
+             relying on the watchdog / next birth message to recover"
+        );
+    }
+
+    let router = Arc::new(ArcSwap::from(build_router(&client, &state).await?));
+
+    // Kick off the initial registration in the background so we start draining
+    // MQTT events immediately.
+    {
+        let state = state.clone();
+        tokio::spawn(async move { register_after_connect(&state).await });
+    }
+
+    let rebuilding = Arc::new(AtomicBool::new(false));
     let mut need_rebuild = false;
 
     while let Ok(event) = subscriber.recv().await {
+        state.watchdog().note(Signal::MqttEvent);
         match event {
             Event::Message(msg) => {
-                let router = router.clone();
+                let router = router.load_full();
                 let state = state.clone();
                 tokio::spawn(async move {
                     if let Err(err) = router.dispatch(msg.clone(), state.clone()).await {
@@ -601,8 +639,28 @@ async fn run_mqtt_loop(
             }
             Event::Connected(status) => {
                 log::info!("MQTT connected with status={status}");
-                if need_rebuild {
-                    router = rebuild_router(&client, &state).await?;
+                if need_rebuild
+                    && rebuilding
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    need_rebuild = false;
+                    let client = client.clone();
+                    let state = state.clone();
+                    let router = router.clone();
+                    let rebuilding = rebuilding.clone();
+                    tokio::spawn(async move {
+                        match build_router(&client, &state).await {
+                            Ok(new_router) => {
+                                router.store(new_router);
+                                register_after_connect(&state).await;
+                            }
+                            Err(err) => {
+                                log::error!("rebuilding mqtt router after reconnect: {err:#}");
+                            }
+                        }
+                        rebuilding.store(false, Ordering::SeqCst);
+                    });
                 }
             }
         }
@@ -672,23 +730,32 @@ pub async fn spawn_hass_integration(
     state
         .set_hass_client(HassClient {
             client: client.clone(),
+            watchdog: state.watchdog().clone(),
         })
         .await;
 
     let disco_prefix = args.hass_discovery_prefix.clone();
     state.set_hass_disco_prefix(disco_prefix).await;
 
+    let loop_task = tokio::spawn(async move { run_mqtt_loop(state, subscriber, client).await });
     tokio::spawn(async move {
-        let res = run_mqtt_loop(state, subscriber, client).await;
-        if let Err(err) = res {
-            log::error!("run_mqtt_loop: {err:#}");
-            log::error!("FATAL: hass integration will not function.");
-            log::error!("Pausing for 30 seconds before terminating.");
-            tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
-            std::process::exit(1);
-        } else {
-            log::info!("run_mqtt_loop exited. We should do something to shutdown gracefully here");
-            std::process::exit(0);
+        match loop_task.await {
+            Ok(Ok(())) => {
+                log::error!("run_mqtt_loop exited cleanly; hass integration cannot continue");
+                std::process::exit(0);
+            }
+            Ok(Err(err)) => {
+                log::error!("run_mqtt_loop: {err:#}");
+                log::error!("FATAL: hass integration will not function.");
+                log::error!("Pausing for 30 seconds before terminating.");
+                tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
+                std::process::exit(1);
+            }
+            Err(join_err) => {
+                log::error!("run_mqtt_loop panicked: {join_err}");
+                log::error!("FATAL: restarting the process so it can recover cleanly.");
+                std::process::exit(1);
+            }
         }
     });
 

@@ -5,6 +5,7 @@ use crate::service::hass::spawn_hass_integration;
 use crate::service::http::run_http_server;
 use crate::service::iot::start_iot_client;
 use crate::service::state::StateHandle;
+use crate::service::watchdog::{run_supervisor, Signal};
 use crate::undoc_api::GoveeUndocumentedApi;
 use crate::version_info::govee_version;
 use crate::UndocApiArguments;
@@ -42,7 +43,9 @@ async fn poll_single_device(state: &StateHandle, device: &Device) -> anyhow::Res
     // <https://github.com/wez/govee2mqtt/issues/250>
     if let Some(lan_device) = &device.lan_device {
         if let Some(client) = state.get_lan_client().await {
-            if let Ok(status) = client.query_status(lan_device).await {
+            if let Ok(Ok(status)) =
+                tokio::time::timeout(Duration::from_secs(12), client.query_status(lan_device)).await
+            {
                 state
                     .device_mut(&lan_device.sku, &lan_device.device)
                     .await
@@ -101,6 +104,9 @@ async fn periodic_state_poll(state: StateHandle) -> anyhow::Result<()> {
                 log::error!("while polling {d}: {err:#}");
             }
         }
+        // Heartbeat for the liveness supervisor: a completed sweep means this
+        // task (and the publish path it exercises) is not wedged.
+        state.watchdog().note(Signal::PollLoop);
 
         sleep(Duration::from_secs(30)).await;
     }
@@ -255,7 +261,12 @@ impl ServeCommand {
                     let state = state.clone();
                     let client = client.clone();
                     tokio::spawn(async move {
-                        if let Ok(status) = client.query_status(&lan_device).await {
+                        if let Ok(Ok(status)) = tokio::time::timeout(
+                            Duration::from_secs(12),
+                            client.query_status(&lan_device),
+                        )
+                        .await
+                        {
                             state
                                 .device_mut(&lan_device.sku, &lan_device.device)
                                 .await
@@ -346,6 +357,10 @@ impl ServeCommand {
                 }
             });
         }
+
+        // Liveness supervisor: restarts the process if a subsystem wedges
+        // (see CLAUDE.md / issue #227).
+        tokio::spawn(run_supervisor(state.clone()));
 
         // start advertising on local mqtt
         spawn_hass_integration(state.clone(), &args.hass_args).await?;

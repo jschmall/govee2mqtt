@@ -5,6 +5,7 @@ use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
+use crate::service::watchdog::Watchdog;
 use crate::temperature::{TemperatureScale, TemperatureValue};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
@@ -26,13 +27,29 @@ pub struct State {
     hass_client: Mutex<Option<HassClient>>,
     hass_discovery_prefix: Mutex<String>,
     temperature_scale: Mutex<TemperatureScale>,
+    watchdog: Arc<Watchdog>,
 }
 
 pub type StateHandle = Arc<State>;
 
 impl State {
     pub fn new() -> Self {
-        Self::default()
+        let watchdog = match Watchdog::from_env() {
+            Ok(watchdog) => watchdog,
+            Err(err) => {
+                log::warn!("invalid GOVEE_WATCHDOG_TIMEOUT: {err:#}; using default");
+                Watchdog::default()
+            }
+        };
+        Self {
+            watchdog: Arc::new(watchdog),
+            ..Self::default()
+        }
+    }
+
+    /// The liveness supervisor's shared heartbeat tracker.
+    pub fn watchdog(&self) -> &Arc<Watchdog> {
+        &self.watchdog
     }
 
     pub async fn set_temperature_scale(&self, scale: TemperatureScale) {
@@ -264,7 +281,10 @@ impl State {
             Some(client) => {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Instant::now() <= deadline {
-                    let status = client.query_status(device).await?;
+                    let status =
+                        tokio::time::timeout(Duration::from_secs(12), client.query_status(device))
+                            .await
+                            .context("timed out querying LAN status")??;
                     let accepted = (acceptor)(&status);
                     self.device_mut(&device.sku, &device.device)
                         .await
@@ -677,8 +697,12 @@ impl State {
         anyhow::bail!("Unable to set scene for {device}");
     }
 
-    // Take care not to call this while you hold a mutable device
-    // reference, as that will deadlock!
+    // DEADLOCK HAZARD: this re-acquires the global `devices_by_id` lock via
+    // `device_by_id`. Never call it while holding a `device_mut` / `MutexGuard`
+    // for any device - the whole bridge will wedge (see the ~80-line guarded
+    // block in `service::iot::handle_iot_message`, which is careful to drop the
+    // guard first). If that ever regresses, the liveness supervisor in
+    // `service::watchdog` will restart the process rather than hang forever.
     pub async fn notify_of_state_change(self: &Arc<Self>, device_id: &str) -> anyhow::Result<()> {
         let Some(canonical_device) = self.device_by_id(device_id).await else {
             anyhow::bail!("cannot find device {device_id}!?");

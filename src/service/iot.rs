@@ -1,6 +1,7 @@
 use crate::ble::{Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumidifierMode};
 use crate::lan_api::{DeviceColor, DeviceStatus};
 use crate::platform_api::from_json;
+use crate::service::mqtt::publish_with_timeout;
 use crate::service::state::StateHandle;
 use crate::undoc_api::{ms_timestamp, DeviceEntry, LoginAccountResponse, ParsedOneClick};
 use crate::UndocApiArguments;
@@ -21,24 +22,31 @@ impl IotClient {
         device.device_ext.device_settings.topic.is_some()
     }
 
+    /// Publish at QoS 0, failing rather than hanging forever if the AWS IoT
+    /// broker connection is wedged. See `crate::service::mqtt`.
+    async fn publish_qos0(
+        &self,
+        topic: impl AsRef<str> + std::fmt::Display,
+        payload: String,
+    ) -> anyhow::Result<()> {
+        publish_with_timeout(&self.client, topic, payload, QoS::AtMostOnce, false).await
+    }
+
     pub async fn request_status_update(&self, device: &DeviceEntry) -> anyhow::Result<()> {
         let device_topic = device.device_topic()?;
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "status",
-                        "cmdVersion": 2,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 0,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await?;
+        self.publish_qos0(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "status",
+                    "cmdVersion": 2,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 0,
+                }
+            }))?,
+        )
+        .await?;
 
         Ok(())
     }
@@ -60,50 +68,44 @@ impl IotClient {
             _ => pwr(on, 1, 0),
         };
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "turn",
-                        "data": {
-                            "val": power_state,
-                        },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_power_state")?;
+        self.publish_qos0(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "turn",
+                    "data": {
+                        "val": power_state,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_power_state")?;
         Ok(())
     }
 
     pub async fn set_brightness(&self, device: &DeviceEntry, percent: u8) -> anyhow::Result<()> {
         log::trace!("set_brightness for {} to {percent}", device.device);
         let device_topic = device.device_topic()?;
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "brightness",
-                        "data": {
-                            "val": percent,
-                        },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_brightness")?;
+        self.publish_qos0(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "brightness",
+                    "data": {
+                        "val": percent,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_brightness")?;
         Ok(())
     }
 
@@ -115,30 +117,27 @@ impl IotClient {
         log::trace!("set_color_temperature for {} to {kelvin}", device.device);
         let device_topic = device.device_topic()?;
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "colorwc",
-                        "data": {
-                            "color": {
-                                "r": 0,
-                                "g": 0,
-                                "b": 0,
-                            },
-                            "colorTemInKelvin": kelvin,
+        self.publish_qos0(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "colorwc",
+                    "data": {
+                        "color": {
+                            "r": 0,
+                            "g": 0,
+                            "b": 0,
                         },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_color_temperature")?;
+                        "colorTemInKelvin": kelvin,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_color_temperature")?;
         Ok(())
     }
 
@@ -152,30 +151,27 @@ impl IotClient {
         log::trace!("set_color_rgb for {} to {r},{g},{b}", device.device);
         let device_topic = device.device_topic()?;
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "colorwc",
-                        "data": {
-                            "color":{
-                                "r": r,
-                                "g": g,
-                                "b": b,
-                            },
-                            "colorTemInKelvin": 0,
+        self.publish_qos0(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "colorwc",
+                    "data": {
+                        "color":{
+                            "r": r,
+                            "g": g,
+                            "b": b,
                         },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::set_color_rgb")?;
+                        "colorTemInKelvin": 0,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::set_color_rgb")?;
         Ok(())
     }
 
@@ -187,38 +183,29 @@ impl IotClient {
         log::trace!("send_real for {} to {commands:?}", device.device);
         let device_topic = device.device_topic()?;
 
-        self.client
-            .publish(
-                device_topic,
-                serde_json::to_string(&serde_json::json!({
-                    "msg": {
-                        "cmd": "ptReal",
-                        "data": {
-                            "command": commands,
-                        },
-                        "cmdVersion": 0,
-                        "transaction": format!("v_{}000", ms_timestamp()),
-                        "type": 1,
-                    }
-                }))?,
-                QoS::AtMostOnce,
-                false,
-            )
-            .await
-            .context("IotClient::send_real")?;
+        self.publish_qos0(
+            device_topic,
+            serde_json::to_string(&serde_json::json!({
+                "msg": {
+                    "cmd": "ptReal",
+                    "data": {
+                        "command": commands,
+                    },
+                    "cmdVersion": 0,
+                    "transaction": format!("v_{}000", ms_timestamp()),
+                    "type": 1,
+                }
+            }))?,
+        )
+        .await
+        .context("IotClient::send_real")?;
         Ok(())
     }
 
     pub async fn activate_one_click(&self, item: &ParsedOneClick) -> anyhow::Result<()> {
         for entry in &item.entries {
             for command in &entry.msgs {
-                self.client
-                    .publish(
-                        entry.topic.as_str(),
-                        serde_json::to_string(command)?,
-                        QoS::AtMostOnce,
-                        false,
-                    )
+                self.publish_qos0(entry.topic.as_str(), serde_json::to_string(command)?)
                     .await
                     .context("sending OneClick")?;
             }
@@ -379,102 +366,16 @@ async fn run_iot_subscriber(
     while let Ok(event) = subscriptions.recv().await {
         match event {
             Event::Message(msg) => {
-                let payload = String::from_utf8_lossy(&msg.payload);
-                log::trace!("{} -> {payload}", msg.topic);
-
-                match from_json::<Packet, _>(&msg.payload) {
-                    Ok(packet) => {
-                        log::debug!("{packet:?}");
-                        if let Some((sku, device_id)) = packet.sku_and_device() {
-                            {
-                                let mut device = state.device_mut(sku, device_id).await;
-                                let mut state = match device.iot_device_status.clone() {
-                                    Some(state) => state,
-                                    None => match device.device_state() {
-                                        Some(state) => DeviceStatus {
-                                            on: state.on,
-                                            brightness: state.brightness,
-                                            color: state.color,
-                                            color_temperature_kelvin: state.kelvin,
-                                        },
-                                        None => DeviceStatus::default(),
-                                    },
-                                };
-
-                                if let Some(v) = packet.state.brightness {
-                                    state.brightness = v;
-                                    state.on = v != 0;
-                                }
-                                if let Some(v) = packet.state.color {
-                                    state.color = v;
-                                    state.on = true;
-                                }
-                                if let Some(v) = packet.state.color_temperature_kelvin {
-                                    state.color_temperature_kelvin = v;
-                                    state.on = true;
-                                }
-
-                                if let Some(op) = &packet.op {
-                                    for cmd in &op.command {
-                                        let decoded = cmd.decode_for_sku(sku);
-                                        log::debug!("Decoded: {decoded:?} for {sku}");
-                                        match decoded {
-                                            GoveeBlePacket::NotifyHumidifierNightlight(nl) => {
-                                                state.brightness = nl.brightness;
-                                                state.color = DeviceColor {
-                                                    r: nl.r,
-                                                    g: nl.g,
-                                                    b: nl.b,
-                                                };
-                                                device.set_nightlight_state(nl);
-                                            }
-                                            GoveeBlePacket::NotifyHumidifierAutoMode(
-                                                HumidifierAutoMode { target_humidity },
-                                            ) => {
-                                                device.set_target_humidity(
-                                                    target_humidity.as_percent(),
-                                                );
-                                            }
-                                            GoveeBlePacket::NotifyHumidifierMode(
-                                                NotifyHumidifierMode { mode, param },
-                                            ) => {
-                                                device.set_humidifier_work_mode_and_param(
-                                                    mode, param,
-                                                );
-                                            }
-                                            GoveeBlePacket::Generic(_) => {
-                                                // Ignore packets that we can't decode
-                                            }
-                                            GoveeBlePacket::SetHumidifierMode(_)
-                                            | GoveeBlePacket::SetHumidifierNightlight(_) => {
-                                                // Ignore packets that are essentially echoing
-                                                // commands sent to the device
-                                            }
-                                            _ => {
-                                                // But warn about the ones we could decode and
-                                                // aren't handling here
-                                                log::warn!(
-                                                    "Taking no action for {decoded:?} for {sku}"
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Check on/off last, as we can synthesize "on"
-                                // if the other fields are present
-                                if let Some(on_off) = packet.state.on_off {
-                                    state.on = on_off != 0;
-                                }
-                                device.set_iot_device_status(state);
-                            }
-                            state.notify_of_state_change(device_id).await?;
-                        }
+                // Handle each message in its own task so that a slow or wedged
+                // state-change publish can never stall processing of subsequent
+                // messages (or, previously, tear down this loop via `?`).
+                let state = state.clone();
+                tokio::spawn(async move {
+                    log::trace!("{} -> {}", msg.topic, String::from_utf8_lossy(&msg.payload));
+                    if let Err(err) = handle_iot_message(&state, &msg.payload).await {
+                        log::error!("handling IoT message: {err:#}");
                     }
-                    Err(err) => {
-                        log::error!("Decoding IoT Packet: {err:#} {payload}");
-                    }
-                }
+                });
             }
             Event::Disconnected(reason) => {
                 log::warn!("IoT disconnected with reason {reason}");
@@ -482,30 +383,112 @@ async fn run_iot_subscriber(
             Event::Connected(status) => {
                 log::info!("IoT (re)connected with status {status}");
 
-                client
+                if let Err(err) = client
                     .subscribe(&acct.topic, mosquitto_rs::QoS::AtMostOnce)
                     .await
-                    .context("subscribe to account topic")?;
-                // This logic tries to subscribe to the same data that is
-                // being sent to the individual devices, but the server
-                // will close the connection on us when we try this.
-                if false {
-                    let devices = state.devices().await;
-                    for d in devices {
-                        if let Some(undoc) = &d.undoc_device_info {
-                            if let Ok(topic) = undoc.entry.device_topic() {
-                                client
-                                    .subscribe(topic, mosquitto_rs::QoS::AtMostOnce)
-                                    .await
-                                    .with_context(|| {
-                                        format!("subscribe to device topic {topic}")
-                                    })?;
-                            }
-                        }
-                    }
+                    .context("subscribe to account topic")
+                {
+                    log::error!("IoT: {err:#}");
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Apply a single IoT status packet to our device state and notify hass.
+async fn handle_iot_message(state: &StateHandle, payload: &[u8]) -> anyhow::Result<()> {
+    let packet = match from_json::<Packet, _>(payload) {
+        Ok(packet) => packet,
+        Err(err) => {
+            log::error!(
+                "Decoding IoT Packet: {err:#} {}",
+                String::from_utf8_lossy(payload)
+            );
+            return Ok(());
+        }
+    };
+
+    log::debug!("{packet:?}");
+    let Some((sku, device_id)) = packet.sku_and_device() else {
+        return Ok(());
+    };
+
+    {
+        let mut device = state.device_mut(sku, device_id).await;
+        let mut status = match device.iot_device_status.clone() {
+            Some(status) => status,
+            None => match device.device_state() {
+                Some(state) => DeviceStatus {
+                    on: state.on,
+                    brightness: state.brightness,
+                    color: state.color,
+                    color_temperature_kelvin: state.kelvin,
+                },
+                None => DeviceStatus::default(),
+            },
+        };
+
+        if let Some(v) = packet.state.brightness {
+            status.brightness = v;
+            status.on = v != 0;
+        }
+        if let Some(v) = packet.state.color {
+            status.color = v;
+            status.on = true;
+        }
+        if let Some(v) = packet.state.color_temperature_kelvin {
+            status.color_temperature_kelvin = v;
+            status.on = true;
+        }
+
+        if let Some(op) = &packet.op {
+            for cmd in &op.command {
+                let decoded = cmd.decode_for_sku(sku);
+                log::debug!("Decoded: {decoded:?} for {sku}");
+                match decoded {
+                    GoveeBlePacket::NotifyHumidifierNightlight(nl) => {
+                        status.brightness = nl.brightness;
+                        status.color = DeviceColor {
+                            r: nl.r,
+                            g: nl.g,
+                            b: nl.b,
+                        };
+                        device.set_nightlight_state(nl);
+                    }
+                    GoveeBlePacket::NotifyHumidifierAutoMode(HumidifierAutoMode {
+                        target_humidity,
+                    }) => {
+                        device.set_target_humidity(target_humidity.as_percent());
+                    }
+                    GoveeBlePacket::NotifyHumidifierMode(NotifyHumidifierMode { mode, param }) => {
+                        device.set_humidifier_work_mode_and_param(mode, param);
+                    }
+                    GoveeBlePacket::Generic(_) => {
+                        // Ignore packets that we can't decode
+                    }
+                    GoveeBlePacket::SetHumidifierMode(_)
+                    | GoveeBlePacket::SetHumidifierNightlight(_) => {
+                        // Ignore packets that are essentially echoing
+                        // commands sent to the device
+                    }
+                    _ => {
+                        // But warn about the ones we could decode and
+                        // aren't handling here
+                        log::warn!("Taking no action for {decoded:?} for {sku}");
+                    }
+                }
+            }
+        }
+
+        // Check on/off last, as we can synthesize "on"
+        // if the other fields are present
+        if let Some(on_off) = packet.state.on_off {
+            status.on = on_off != 0;
+        }
+        device.set_iot_device_status(status);
+    }
+
+    state.notify_of_state_change(device_id).await?;
     Ok(())
 }
