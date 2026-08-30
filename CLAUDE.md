@@ -57,10 +57,17 @@
 
   ## Build / deploy notes
 
-  - Bridge is Rust. The HA add-on is a separate wrapper (Docker image around `/app/govee serve`).
-    To run the patched bridge you either build the add-on image from your fork or run the bridge
-    container directly. Figure out the add-on repo (`wez/govee2mqtt` has `Dockerfile` + the
-    home-assistant add-on config) and point a local add-on at your fork.
+  - Bridge is Rust. This fork's HA add-on (`addon/`) has **no `image:` key** — HA Supervisor
+    builds it from source on the box: `addon/Dockerfile` does a multi-stage `cargo build` of the
+    fork's `main` branch (`ARG GOVEE_REF`) onto the standard HA Debian base. `ARG BUILD_VERSION`
+    (fed from `addon/config.yaml` `version:`) busts the git-clone layer cache.
+  - Deploy flow: add `https://github.com/jschmall/govee2mqtt` as a custom add-on repository in HA,
+    install "Govee to MQTT Bridge" (it builds, ~5 min on amd64). To ship new commits: push to
+    `main`, bump `version:` in `addon/config.yaml`, then Update/Rebuild the add-on in HA.
+  - Container CI (`.github/workflows/build.yml`, cosign, ghcr publishing) was removed — this fork
+    builds on-device. `.github/workflows/pr.yml` still runs `cargo build`/`test`/`fmt`.
+  - `GOVEE_WATCHDOG_TIMEOUT` (add-on option `watchdog_timeout`, seconds; default 300, `0` disables)
+    controls the liveness supervisor added in this fork.
   - Env vars the deployment uses: `GOVEE_MQTT_HOST/PORT/USER/PASSWORD`, `GOVEE_LAN_SCAN` (device
     IP), `GOVEE_API_KEY`, `GOVEE_LAN_BROADCAST_ALL=true`, `GOVEE_TEMPERATURE_SCALE`.
   - `RUST_LOG=govee=debug` (or `trace`) for the MQTT/LAN internals while diagnosing.

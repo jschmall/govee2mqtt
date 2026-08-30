@@ -89,6 +89,13 @@ configuration:
       global broadcast address 255.255.255.255. To be honest, if
       multicast-UDP doesn't work, this isn't likely to work any
       better.
+  watchdog_timeout:
+    name: Watchdog Timeout (seconds)
+    description: >-
+      The internal liveness supervisor restarts the add-on if the MQTT
+      publish path, the poll loop, or the MQTT event loop stalls for
+      longer than this many seconds. Default is 300. Set to 0 to disable
+      the supervisor.
 
 
 

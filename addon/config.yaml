@@ -1,6 +1,8 @@
+# No `image:` key on purpose: Home Assistant builds this add-on from source on
+# the box (see Dockerfile). Bump `version` whenever you want HA to pick up new
+# commits from the fork.
 name: Govee to MQTT Bridge
-image: ghcr.io/jschmall/govee2mqtt-{arch}
-version: "2026.03.25-ab9deb66"
+version: "2026.08.30"
 slug: govee2mqtt
 description: Control Govee Devices
 url: https://github.com/jschmall/govee2mqtt
@@ -43,3 +45,4 @@ schema:
   broadcast_all: "bool?"
   global_broadcast: "bool?"
   scan: "str?"
+  watchdog_timeout: "int?"
