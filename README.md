@@ -43,20 +43,15 @@ via the [Home Assistant MQTT Integration](https://www.home-assistant.io/integrat
 * [Is my device supported?](docs/SKUS.md)
 * [Check out the FAQ](docs/FAQ.md)
 
-## Want to show your support or gratitude?
-
-It takes significant effort to build, maintain and support users of software
-like this. If you can spare something to say thanks, it is appreciated!
-
-* [Sponsor me on Github](https://github.com/sponsors/wez)
-* [Sponsor me on Patreon](https://patreon.com/WezFurlong)
-* [Sponsor me on Ko-Fi](https://ko-fi.com/wezfurlong)
-* [Sponsor me via liberapay](https://liberapay.com/wez)
-
 ## Credits
 
-This work is based on my earlier work with [Govee LAN
-Control](https://github.com/wez/govee-lan-hass/).
+This is a fork of [wez/govee2mqtt](https://github.com/wez/govee2mqtt) by Wez
+Furlong, which in turn is based on Wez's earlier
+[Govee LAN Control](https://github.com/wez/govee-lan-hass/). If you find this
+software useful, please consider supporting the upstream author:
+
+* [Sponsor Wez on Github](https://github.com/sponsors/wez)
+* [Sponsor Wez on Ko-Fi](https://ko-fi.com/wezfurlong)
 
 The AWS IoT support was made possible by the work of @bwp91 in
 [homebridge-govee](https://github.com/bwp91/homebridge-govee/).

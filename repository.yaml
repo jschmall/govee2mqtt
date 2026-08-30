@@ -1,3 +1,3 @@
 name: Govee to MQTT Bridge
-url: https://github.com/wez/govee2mqtt
-maintainer: Wez Furlong <govee2mqtt@wez.wezfurlong.org>
+url: https://github.com/jschmall/govee2mqtt
+maintainer: Jared <jschmall@gmail.com>
