@@ -2,7 +2,7 @@
 # the box (see Dockerfile). Bump `version` whenever you want HA to pick up new
 # commits from the fork.
 name: Govee to MQTT Bridge
-version: "2026.08.30"
+version: "2026.09.07"
 slug: govee2mqtt
 description: Control Govee Devices
 url: https://github.com/jschmall/govee2mqtt
