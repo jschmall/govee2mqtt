@@ -92,10 +92,13 @@ configuration:
   watchdog_timeout:
     name: Watchdog Timeout (seconds)
     description: >-
-      The internal liveness supervisor restarts the add-on if the MQTT
-      publish path, the poll loop, or the MQTT event loop stalls for
-      longer than this many seconds. Default is 300. Set to 0 to disable
-      the supervisor.
+      The internal liveness supervisor restarts the add-on if any of its
+      three independent heartbeats goes stale for longer than this many
+      seconds: the device poll loop, the MQTT publish/serve heartbeat, or
+      the MQTT receive/dispatch loop. All three are kept alive on their
+      own every ~60s by the supervisor, so this is a shared ceiling, not
+      a per-signal setting. Value is in seconds; default is 300. Set to
+      0 to disable the supervisor.
 
 
 

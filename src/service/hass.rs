@@ -155,7 +155,7 @@ impl HassClient {
     ) -> anyhow::Result<()> {
         log::trace!("{topic} -> {payload}");
         publish_with_timeout(&self.client, topic, payload, QoS::AtMostOnce, false).await?;
-        self.watchdog.note(Signal::MqttPublish);
+        self.watchdog.note(Signal::ServeHeartbeat);
         Ok(())
     }
 
@@ -167,7 +167,7 @@ impl HassClient {
         let payload = serde_json::to_string(&payload)?;
         log::trace!("{topic} -> {payload}");
         publish_with_timeout(&self.client, topic, payload, QoS::AtMostOnce, false).await?;
-        self.watchdog.note(Signal::MqttPublish);
+        self.watchdog.note(Signal::ServeHeartbeat);
         Ok(())
     }
 
@@ -229,6 +229,13 @@ pub fn availability_topic() -> String {
 
 pub fn oneclick_topic() -> String {
     "gv2mqtt/oneclick".to_string()
+}
+
+/// Loopback topic the bridge subscribes to itself (see `build_router`). The
+/// watchdog supervisor publishes here periodically; receiving the message back
+/// proves the receive/dispatch path is alive (see `watchdog::Signal::MqttLoop`).
+pub fn watchdog_heartbeat_topic() -> String {
+    "gv2mqtt/watchdog/heartbeat".to_string()
 }
 
 pub fn purge_cache_topic() -> String {
@@ -398,6 +405,13 @@ async fn mqtt_light_segment_command(
     Ok(())
 }
 
+async fn mqtt_watchdog_heartbeat(State(_state): State<StateHandle>) -> anyhow::Result<()> {
+    // No-op: just receiving this (subscribed-to) message and reaching dispatch
+    // is the point. The liveness ping happens unconditionally in
+    // `run_mqtt_loop`'s event match, before this handler ever runs.
+    Ok(())
+}
+
 async fn mqtt_purge_caches(State(state): State<StateHandle>) -> anyhow::Result<()> {
     log::info!("mqtt_purge_caches");
     crate::cache::purge_cache()?;
@@ -545,6 +559,9 @@ async fn run_mqtt_loop(
         router.route(oneclick_topic(), mqtt_oneclick).await?;
         router.route(purge_cache_topic(), mqtt_purge_caches).await?;
         router
+            .route(watchdog_heartbeat_topic(), mqtt_watchdog_heartbeat)
+            .await?;
+        router
             .route(
                 "gv2mqtt/:id/request-platform-data",
                 mqtt_request_platform_data,
@@ -622,7 +639,7 @@ async fn run_mqtt_loop(
     let mut need_rebuild = false;
 
     while let Ok(event) = subscriber.recv().await {
-        state.watchdog().note(Signal::MqttEvent);
+        state.watchdog().note(Signal::MqttLoop);
         match event {
             Event::Message(msg) => {
                 let router = router.load_full();
@@ -703,13 +720,20 @@ pub async fn spawn_hass_integration(
             .connect(
                 &mqtt_host,
                 mqtt_port.into(),
-                Duration::from_secs(120),
+                // Keep-alive interval: libmosquitto's internal loop thread
+                // handles PINGREQ/PINGRESP transparently and doesn't surface
+                // them to us, so this only controls how fast a dead TCP
+                // connection is noticed (via `Event::Disconnected`).
+                Duration::from_secs(45),
                 args.mqtt_bind_address.as_deref(),
             )
             .await
         {
             Ok(status) => {
-                log::info!("Connected to mqtt broker {mqtt_host}:{mqtt_port}, status={status}");
+                // Same CONNACK as the `Event::Connected` log in `run_mqtt_loop`
+                // below; keep this one at debug to avoid double-logging every
+                // connect.
+                log::debug!("Connected to mqtt broker {mqtt_host}:{mqtt_port}, status={status}");
                 connected = true;
                 break;
             }

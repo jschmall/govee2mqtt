@@ -45,4 +45,4 @@ schema:
   broadcast_all: "bool?"
   global_broadcast: "bool?"
   scan: "str?"
-  watchdog_timeout: "int?"
+  watchdog_timeout: "int?" # seconds; 0 disables the watchdog
