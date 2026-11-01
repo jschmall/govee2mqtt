@@ -63,7 +63,9 @@
     (fed from `addon/config.yaml` `version:`) busts the git-clone layer cache.
   - Deploy flow: add `https://github.com/jschmall/govee2mqtt` as a custom add-on repository in HA,
     install "Govee to MQTT Bridge" (it builds, ~5 min on amd64). To ship new commits: push to
-    `main`, bump `version:` in `addon/config.yaml`, then Update/Rebuild the add-on in HA.
+    `main` on `origin` (the canonical repo; the GitHub copy HA builds from is a push mirror that
+    updates within seconds), bump `version:` in `addon/config.yaml`, then Update/Rebuild the add-on in HA.
+  - **GitHub is a push mirror, not the working repo.** `origin` is the canonical repo; the GitHub copy is force-pushed from it on every push. Never push, merge a PR, or tag on GitHub: anything done there is overwritten at the next sync. To take a GitHub PR, fetch its branch, merge it into `origin`, and let the mirror carry it back.
   - Container CI (`.github/workflows/build.yml`, cosign, ghcr publishing) was removed — this fork
     builds on-device. `.github/workflows/pr.yml` still runs `cargo build`/`test`/`fmt`.
   - `GOVEE_WATCHDOG_TIMEOUT` (add-on option `watchdog_timeout`, seconds; default 300, `0` disables)
