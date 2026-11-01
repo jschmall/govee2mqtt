@@ -1,4 +1,4 @@
-## The bug we're fixing                                                                                                                                                                                                               13:50:10 [0/1351]
+## The bug we're fixing
 
   **Symptom:** Every so often, all Govee entities in Home Assistant go `unavailable` and stay that
   way for hours/days. Restarting the bridge process fixes it 100% of the time.
@@ -72,17 +72,8 @@
     IP), `GOVEE_API_KEY`, `GOVEE_LAN_BROADCAST_ALL=true`, `GOVEE_TEMPERATURE_SCALE`.
   - `RUST_LOG=govee=debug` (or `trace`) for the MQTT/LAN internals while diagnosing.
 
-  ## Current mitigation already in place (HA side — don't remove without telling the user)
+  ## Deployment-specific notes
 
-  `automation.govee2mqtt_watchdog` in `/homeassistant/automations.yaml` on the production HA:
-  `light.front_porch_light` unavailable for 3 min → `hassio.addon_restart` add-on
-  `836f3fbe_govee2mqtt` → notify if a restart doesn't recover it → 15-min cooldown. This caps
-  outages at ~5 min. The fork's goal is to make the watchdog unnecessary.
-
-  ## Deployment specifics (production instance this came from)
-
-  - Add-on slug `836f3fbe_govee2mqtt`, version `2026.03.25-ab9deb66`, `host_network: true`.
-  - MQTT broker `10.0.50.21:1883` (user `iot`) — external, on a different subnet from the device.
-  - Device: H7075 "Outdoor Wall Light", id `1C65D65086460555`, LAN IP `10.0.15.51`.
-  - Cross-subnet MQTT path is a candidate aggravator (idle-flow drops), but the lack of any
-    reconnect attempt in the logs still points at the bridge not noticing/handling it.
+  The production instance's details (HA add-on slug, the HA-side watchdog automation that must
+  not be removed without telling the user, MQTT broker address, device ID/IP) live in
+  `CLAUDE.local.md`, which is gitignored. This repo is public; keep network specifics there.
